@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #050505;
+    color: #f4f4f5;
+    font-family: var(--font-sans);
+  }
+}
+
+.calcgrid-canvas {
+  background-color: #050505;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.calcgrid-active-card {
+  border: 1px solid rgba(6, 182, 212, 0.55);
+  box-shadow: 0 0 0 1px rgba(6, 182, 212, 0.15);
+}
+
+.calcgrid-drag-region {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.calcgrid-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Custom slim dark scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #050505;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1e212b;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2b3040;
+}
+
+.calcgrid-thin-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.calcgrid-thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.calcgrid-thin-scroll::-webkit-scrollbar-thumb {
+  background: #232734;
+  border-radius: 999px;
+}
+
+.calcgrid-thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: #353b4e;
+}
