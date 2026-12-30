@@ -31,8 +31,11 @@ import {
   formatExpressionForDisplay,
   formatNumberUa,
   formatRawNumber,
+  hasCalculationOperation,
   insertSmartParenthesis,
   normalizeFloat,
+  sanitizeExpressionForEvaluate,
+  sanitizePastedExpression,
   toggleSign,
 } from './utils/calcEngine';
 import { APP_VERSION, createCalcGridSession, formatSessionMarkdown } from './utils/exportFormatters';
@@ -41,7 +44,8 @@ type BlockInputAction =
   | KeypadAction
   | { type: 'BACKSPACE' }
   | { type: 'OPEN_PAREN' }
-  | { type: 'CLOSE_PAREN' };
+  | { type: 'CLOSE_PAREN' }
+  | { type: 'PASTE_EXPRESSION'; pasted: string };
 
 interface PointerDragPreview {
   blockId: string;
@@ -85,6 +89,20 @@ function createFreshBlock(indexNumber: number, order = 0): CalculatorBlock {
   };
 }
 
+function computeNextBlockNumber(list: CalculatorBlock[]): number {
+  let maxNum = list.length;
+  for (const block of list) {
+    const match = block.title.trim().match(/^Калькулятор\s+(\d+)$/i);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+  return maxNum + 1;
+}
+
 function reindexBlockOrders(list: CalculatorBlock[]): CalculatorBlock[] {
   return list.map((block, index) =>
     block.order === index ? block : { ...block, order: index }
@@ -105,18 +123,8 @@ function withLivePreview(block: CalculatorBlock, nextExpression: string): Calcul
     };
   }
 
-  if (preview.kind === 'error') {
-    return {
-      ...block,
-      expression: nextExpression,
-      lastExpression: '',
-      result: 0,
-      hasError: true,
-      justEvaluated: false,
-    };
-  }
-
-  // Incomplete mid-typing state (e.g. "420 * "): keep current valid result without flashing error
+  // Incomplete mid-typing state (e.g. "420 * " or "100 / 0" while typing "100 / 0,5"):
+  // keep current valid result without flashing error or wiping input
   return {
     ...block,
     expression: nextExpression,
@@ -139,17 +147,11 @@ function applyBlockAction(block: CalculatorBlock, action: BlockInputAction): Cal
       };
 
     case 'BACKSPACE': {
-      if (block.hasError) {
-        return {
-          ...block,
-          expression: '',
-          lastExpression: '',
-          result: 0,
-          hasError: false,
-          justEvaluated: false,
-        };
-      }
-      const sourceExpr = block.justEvaluated ? formatRawNumber(block.result) : block.expression;
+      const sourceExpr = block.hasError
+        ? block.lastExpression || block.expression
+        : block.justEvaluated
+          ? formatRawNumber(block.result)
+          : block.expression;
       const nextExpr = sourceExpr.slice(0, -1);
       if (!nextExpr) {
         return {
@@ -238,30 +240,61 @@ function applyBlockAction(block: CalculatorBlock, action: BlockInputAction): Cal
       return withLivePreview(block, nextExpr);
     }
 
-    case 'EVALUATE': {
-      const trimmed = block.expression.trim();
-      if (!trimmed) {
+    case 'PASTE_EXPRESSION': {
+      const pasted = action.pasted;
+      if (!pasted) {
         return block;
       }
 
-      const evalResult = evaluateExpression(trimmed);
+      if (!block.hasError && !block.justEvaluated && block.expression.trim()) {
+        const trimmedEnd = block.expression.trimEnd();
+        const lastChar = trimmedEnd[trimmedEnd.length - 1];
+        if (lastChar === '+' || lastChar === '-' || lastChar === '*' || lastChar === '/' || lastChar === '(') {
+          const needsParens = pasted.startsWith('-') && lastChar !== '(' && lastChar !== '*' && lastChar !== '/';
+          const nextExpr = needsParens ? `${trimmedEnd}(${pasted})` : `${trimmedEnd}${pasted}`;
+          return withLivePreview(block, nextExpr);
+        }
+      }
+
+      return withLivePreview(block, pasted);
+    }
+
+    case 'EVALUATE': {
+      const rawTrimmed = block.expression.trim();
+      if (!rawTrimmed) {
+        return block;
+      }
+
+      const sanitized = sanitizeExpressionForEvaluate(rawTrimmed);
+      if (!sanitized) {
+        return {
+          ...block,
+          expression: '',
+          lastExpression: '',
+          result: 0,
+          hasError: false,
+          justEvaluated: false,
+        };
+      }
+
+      const evalResult = evaluateExpression(sanitized);
       if (!evalResult.ok) {
         return {
           ...block,
-          lastExpression: trimmed,
+          lastExpression: sanitized,
           result: 0,
           hasError: true,
           justEvaluated: true,
         };
       }
 
-      const shouldRecordHistory = !block.justEvaluated;
+      const shouldRecordHistory = !block.justEvaluated && hasCalculationOperation(sanitized);
       const nextHistory = shouldRecordHistory
         ? [
             ...block.history,
             {
               id: createId(),
-              expression: formatExpressionForDisplay(trimmed),
+              expression: formatExpressionForDisplay(sanitized),
               result: evalResult.value,
               formattedResult: formatNumberUa(evalResult.value),
               timestamp: new Date().toISOString(),
@@ -271,7 +304,7 @@ function applyBlockAction(block: CalculatorBlock, action: BlockInputAction): Cal
 
       return {
         ...block,
-        lastExpression: trimmed,
+        lastExpression: sanitized,
         expression: formatRawNumber(evalResult.value),
         result: evalResult.value,
         hasError: false,
@@ -615,7 +648,7 @@ export default function App() {
 
       setBlocks(ordered);
       setActiveBlockId(nextActiveId);
-      nextBlockCounterRef.current = ordered.length + 1;
+      nextBlockCounterRef.current = computeNextBlockNumber(ordered);
       setPendingImportSession(null);
       showToast(`Сесію завантажено (${pluralizeBlocksUk(ordered.length)})`, 'accent');
     },
@@ -825,7 +858,7 @@ export default function App() {
         return;
       }
 
-      // Ctrl/Cmd + S (Save .json) & Ctrl/Cmd + O (Open .json)
+      // Ctrl/Cmd + S (Save .json), Ctrl/Cmd + O (Open .json), Ctrl/Cmd + C (Copy Active Block Result)
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
         if (e.code === 'KeyS') {
           e.preventDefault();
@@ -836,6 +869,14 @@ export default function App() {
           e.preventDefault();
           handleOpenJsonTrigger();
           return;
+        }
+        if (e.code === 'KeyC' && activeBlockId) {
+          const selection = window.getSelection()?.toString() ?? '';
+          if (!selection.trim()) {
+            e.preventDefault();
+            void handleCopyBlockResult(activeBlockId);
+            return;
+          }
         }
       }
 
@@ -894,7 +935,12 @@ export default function App() {
         action = { type: 'OPERATOR', op: '*' };
       } else if (e.code === 'NumpadDivide' || e.key === '/') {
         action = { type: 'OPERATOR', op: '/' };
-      } else if (e.code === 'NumpadDecimal' || e.key === '.' || e.key === ',') {
+      } else if (
+        e.code === 'NumpadDecimal' ||
+        e.key === '.' ||
+        e.key === ',' ||
+        (!e.shiftKey && (e.code === 'Period' || e.code === 'Comma'))
+      ) {
         action = { type: 'DECIMAL' };
       } else if (e.key === '(') {
         action = { type: 'OPEN_PAREN' };
@@ -916,8 +962,43 @@ export default function App() {
       }
     };
 
+    const handlePaste = (e: ClipboardEvent) => {
+      if (isAnyModalOpen || !activeBlockId) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const rawText = e.clipboardData?.getData('text') ?? '';
+      if (!rawText.trim()) {
+        return;
+      }
+
+      e.preventDefault();
+      const sanitized = sanitizePastedExpression(rawText);
+      if (!sanitized) {
+        showToast('У буфері немає числа або виразу', 'error');
+        return;
+      }
+
+      dispatchBlockAction(activeBlockId, { type: 'PASTE_EXPRESSION', pasted: sanitized });
+      showToast('Значення вставлено', 'accent');
+    };
+
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('paste', handlePaste);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('paste', handlePaste);
+    };
   }, [
     activeBlockId,
     isAnyModalOpen,
@@ -926,8 +1007,10 @@ export default function App() {
     handleDuplicateBlock,
     handleToggleHistory,
     handleCopyTotal,
+    handleCopyBlockResult,
     handleExportJson,
     handleOpenJsonTrigger,
+    showToast,
   ]);
 
   return (

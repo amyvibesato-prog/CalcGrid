@@ -1,7 +1,7 @@
 import type { CalcGridSession, CalculatorBlock } from '../types/calculator';
 import { formatNumberUa, normalizeFloat } from './calcEngine';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.1';
 export const SESSION_SCHEMA_VERSION = 1;
 
 function pad2(n: number): string {

@@ -1,7 +1,7 @@
 {
   "name": "calcgrid",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Мінімалістичний офлайн-простір мульти-калькуляторів із живою загальною сумою",
   "main": "dist-electron/main.cjs",
   "type": "module",

@@ -8,7 +8,7 @@ import type {
 
 const desktopAPI: CalcGridDesktopAPI = {
   isElectron: true,
-  version: process.env.npm_package_version || '1.0.0',
+  version: process.env.npm_package_version || '1.0.1',
 
   minimizeWindow: () => ipcRenderer.invoke('window:minimize'),
   toggleMaximizeWindow: () => ipcRenderer.invoke('window:maximize-toggle'),

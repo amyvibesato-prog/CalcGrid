@@ -37,19 +37,13 @@ export function normalizeFloat(num: number): number {
     return 0;
   }
 
-  // Strip binary IEEE-754 representation dust (e.g. 0.30000000000000004)
-  const precisionCleaned = Number(num.toPrecision(12));
-  if (Math.abs(precisionCleaned) < 1e-12) {
+  // Strip IEEE-754 binary dust (17th digit, e.g. 0.30000000000000004) while preserving 15 significant digits
+  const precisionCleaned = Number(num.toPrecision(15));
+  if (Math.abs(precisionCleaned) < 1e-15) {
     return 0;
   }
 
-  // Cap decimal places cleanly to at most 10 digits for standard-range numbers
-  if (Math.abs(precisionCleaned) < 1e12) {
-    const rounded = Number(precisionCleaned.toFixed(10));
-    return rounded === 0 ? 0 : rounded;
-  }
-
-  return precisionCleaned;
+  return precisionCleaned === 0 ? 0 : precisionCleaned;
 }
 
 /**
@@ -87,6 +81,26 @@ function tokenize(rawInput: string): Token[] | null {
 
       if (numStr === '.') {
         return null;
+      }
+
+      // Support scientific notation (e.g. 1e-7, 2.5e+22) for chained operations
+      if (i < input.length && (input[i] === 'e' || input[i] === 'E')) {
+        let expIdx = i + 1;
+        let expPart = 'e';
+        if (expIdx < input.length && (input[expIdx] === '+' || input[expIdx] === '-')) {
+          expPart += input[expIdx];
+          expIdx += 1;
+        }
+        let expDigits = '';
+        while (expIdx < input.length && input[expIdx] >= '0' && input[expIdx] <= '9') {
+          expDigits += input[expIdx];
+          expIdx += 1;
+        }
+        if (!expDigits) {
+          return null;
+        }
+        numStr += expPart + expDigits;
+        i = expIdx;
       }
 
       tokens.push({ type: 'NUMBER', value: numStr });
@@ -286,13 +300,80 @@ export function evaluateExpression(rawInput: string): EvalResult {
 }
 
 /**
+ * Cleans trailing dangling operators/dots/empty '(' and auto-closes open parentheses
+ * when the user presses '='.
+ */
+export function sanitizeExpressionForEvaluate(rawInput: string): string {
+  let cleaned = rawInput
+    .trim()
+    .replace(/,/g, '.')
+    .replace(/×/g, '*')
+    .replace(/÷/g, '/')
+    .replace(/−/g, '-');
+
+  if (!cleaned) {
+    return '';
+  }
+
+  // Strip trailing incomplete operators, lone decimal points, or empty open parens
+  while (cleaned.length > 0) {
+    const trimmedEnd = cleaned.trimEnd();
+    if (!trimmedEnd) {
+      return '';
+    }
+    const last = trimmedEnd[trimmedEnd.length - 1];
+    if (BINARY_OPS.has(last) || last === '.' || last === '(') {
+      cleaned = trimmedEnd.slice(0, -1);
+      continue;
+    }
+    cleaned = trimmedEnd;
+    break;
+  }
+
+  if (!cleaned) {
+    return '';
+  }
+
+  let openParens = 0;
+  for (const ch of cleaned) {
+    if (ch === '(') openParens += 1;
+    if (ch === ')') openParens -= 1;
+  }
+
+  if (openParens > 0) {
+    cleaned += ')'.repeat(openParens);
+  }
+
+  return cleaned;
+}
+
+/**
+ * Returns true if the expression contains an actual math operation (not just a bare single number),
+ * so pressing '=' on a standalone number like "150" doesn't clutter history with "150 = 150".
+ */
+export function hasCalculationOperation(rawInput: string): boolean {
+  const tokens = tokenize(rawInput);
+  if (!tokens || tokens.length <= 1) {
+    return false;
+  }
+  if (
+    tokens.length === 2 &&
+    tokens[0].type === 'OP' &&
+    (tokens[0].value === '-' || tokens[0].value === '+') &&
+    tokens[1].type === 'NUMBER'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Evaluates an in-progress expression for live display and total sum without
- * flashing "Помилка" while the user is mid-typing (e.g. trailing operator or unclosed parenthesis).
- * Returns { kind: 'error' } only for real math errors like division by zero.
+ * flashing "Помилка" or wiping input while the user is mid-typing (e.g. "100 / 0" on the way to "100 / 0,05").
  */
 export function evaluateLivePreview(
   rawInput: string
-): { kind: 'valid'; value: number } | { kind: 'incomplete' } | { kind: 'error' } {
+): { kind: 'valid'; value: number } | { kind: 'incomplete' } {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     return { kind: 'valid', value: 0 };
@@ -303,15 +384,7 @@ export function evaluateLivePreview(
     return { kind: 'valid', value: direct.value };
   }
 
-  // Detect explicit division by zero even before pressing "="
   const compact = trimmed.replace(/\s+/g, '');
-  const lastChar = compact[compact.length - 1];
-  const isTrailingOperatorOrOpenParen =
-    BINARY_OPS.has(lastChar) || lastChar === '(' || lastChar === '.' || lastChar === ',';
-
-  if (isTrailingOperatorOrOpenParen) {
-    return { kind: 'incomplete' };
-  }
 
   // Check if auto-closing open parentheses yields a valid value
   let openParens = 0;
@@ -325,11 +398,10 @@ export function evaluateLivePreview(
     if (closedAttempt.ok) {
       return { kind: 'valid', value: closedAttempt.value };
     }
-    return { kind: 'incomplete' };
   }
 
-  // Complete syntax that failed (e.g. division by zero like 10/0 or invalid syntax like 5))
-  return { kind: 'error' };
+  // Never trigger destructive error state mid-typing; real errors surface only on '='
+  return { kind: 'incomplete' };
 }
 
 /**
@@ -369,14 +441,19 @@ export function formatNumberUa(value: number): string {
 }
 
 /**
- * Formats a raw numeric value suitable for copying to clipboard (clean decimal dot, no spaces).
+ * Formats a raw numeric value suitable for copying to clipboard or continuing an expression
+ * (clean decimal dot, no spaces, expands moderate small decimals like 1e-7 -> 0.0000001).
  */
 export function formatRawNumber(value: number): string {
   const normalized = normalizeFloat(value);
   if (!Number.isFinite(normalized)) {
     return '0';
   }
-  return String(normalized);
+  const str = String(normalized);
+  if ((str.includes('e-') || str.includes('E-')) && Math.abs(normalized) >= 1e-10) {
+    return normalized.toFixed(10).replace(/\.?0+$/, '');
+  }
+  return str;
 }
 
 /**
@@ -406,6 +483,26 @@ export function formatExpressionForDisplay(expr: string): string {
       while (i < expr.length && ((expr[i] >= '0' && expr[i] <= '9') || expr[i] === '.')) {
         numStr += expr[i];
         i += 1;
+      }
+
+      // Keep scientific notation intact if present (e.g. 1e+22, 1.5e-12)
+      if (i < expr.length && (expr[i] === 'e' || expr[i] === 'E')) {
+        let expIdx = i + 1;
+        let expStr = 'e';
+        if (expIdx < expr.length && (expr[expIdx] === '+' || expr[expIdx] === '-')) {
+          expStr += expr[expIdx];
+          expIdx += 1;
+        }
+        let expDigits = '';
+        while (expIdx < expr.length && expr[expIdx] >= '0' && expr[expIdx] <= '9') {
+          expDigits += expr[expIdx];
+          expIdx += 1;
+        }
+        if (expDigits) {
+          tokens.push(`${numStr.replace('.', ',')}${expStr}${expDigits}`);
+          i = expIdx;
+          continue;
+        }
       }
 
       const [intPart, decPart] = numStr.split('.');
@@ -503,13 +600,20 @@ export function appendOperator(expr: string, op: '+' | '-' | '*' | '/'): string 
   }
 
   if (BINARY_OPS.has(lastChar)) {
-    // Allow negative sign right after * or /? Better to cleanly replace operator unless it's already a single unary '-'
     if (expr.length === 1 && lastChar === '-') {
       return op === '-' ? '-' : '';
     }
     const prevChar = expr[expr.length - 2];
     if (lastChar === '-' && prevChar === '(') {
       return op === '-' ? expr : expr.slice(0, -1);
+    }
+    // Allow typing unary minus directly after * or / (e.g. 5 * -2 = -10)
+    if ((lastChar === '*' || lastChar === '/') && op === '-') {
+      return expr + '-';
+    }
+    // If replacing a compound operator+unary-minus like "5*-" with "+", "*", or "/", replace the whole trailing operator cluster
+    if (lastChar === '-' && (prevChar === '*' || prevChar === '/')) {
+      return op === '-' ? expr : expr.slice(0, -2) + op;
     }
     return expr.slice(0, -1) + op;
   }
@@ -614,31 +718,40 @@ export function toggleSign(expr: string): string {
   }
 
   // Case 1: ends with (-123.45) -> unwrap to 123.45
-  const wrappedNegMatch = expr.match(/\(-([0-9.]+)\)$/);
+  const wrappedNegMatch = expr.match(/\(-([0-9.]+(?:e[+-]?[0-9]+)?)\)$/i);
   if (wrappedNegMatch) {
     return expr.slice(0, -wrappedNegMatch[0].length) + wrappedNegMatch[1];
   }
 
   // Case 2: entire expression is a single negative number "-123.45" -> "123.45"
-  const fullNegMatch = expr.match(/^-([0-9.]+)$/);
+  const fullNegMatch = expr.match(/^-([0-9.]+(?:e[+-]?[0-9]+)?)$/i);
   if (fullNegMatch) {
     return fullNegMatch[1];
   }
 
   // Case 3: entire expression is a single positive number "123.45" -> "-123.45"
-  const fullPosMatch = expr.match(/^([0-9.]+)$/);
+  const fullPosMatch = expr.match(/^([0-9.]+(?:e[+-]?[0-9]+)?)$/i);
   if (fullPosMatch) {
     return `-${fullPosMatch[1]}`;
   }
 
   // Case 4: expression ends with an unclosed "(-123.45" -> "(123.45"
-  const openParenNegMatch = expr.match(/\(-([0-9.]+)$/);
+  const openParenNegMatch = expr.match(/\(-([0-9.]+(?:e[+-]?[0-9]+)?)$/i);
   if (openParenNegMatch) {
     return expr.slice(0, -openParenNegMatch[0].length) + `(${openParenNegMatch[1]}`;
   }
 
+  // Case 4b: expression ends with "*-123.45" or "/-123.45" -> unwrap unary minus to "*123.45" / "/123.45"
+  const mulDivNegMatch = expr.match(/([*/])-([0-9.]+(?:e[+-]?[0-9]+)?)$/i);
+  if (mulDivNegMatch) {
+    return (
+      expr.slice(0, -mulDivNegMatch[0].length) +
+      `${mulDivNegMatch[1]}${mulDivNegMatch[2]}`
+    );
+  }
+
   // Case 5: expression ends with a positive number after an operator -> wrap in (-num)
-  const trailingNumMatch = expr.match(/([0-9.]+)$/);
+  const trailingNumMatch = expr.match(/([0-9.]+(?:e[+-]?[0-9]+)?)$/i);
   if (trailingNumMatch) {
     const prefix = expr.slice(0, -trailingNumMatch[1].length);
     const prevChar = prefix[prefix.length - 1];
@@ -649,6 +762,45 @@ export function toggleSign(expr: string): string {
   }
 
   return expr;
+}
+
+/**
+ * Sanitizes pasted clipboard text into a clean calculator expression or returns null if invalid.
+ */
+export function sanitizePastedExpression(rawClipboard: string): string | null {
+  if (typeof rawClipboard !== 'string') {
+    return null;
+  }
+
+  const cleaned = rawClipboard
+    .trim()
+    .replace(/[\s\u00A0\u202F]+/g, '')
+    .replace(/(?:грн\.?|uah|₴|\$|€)/gi, '')
+    .replace(/−|–|—/g, '-')
+    .replace(/×/g, '*')
+    .replace(/÷|:/g, '/')
+    .replace(/,/g, '.');
+
+  if (!cleaned) {
+    return null;
+  }
+
+  const tokens = tokenize(cleaned);
+  if (!tokens || tokens.length === 0) {
+    return null;
+  }
+
+  // Verify it contains at least one number token and forms a valid evaluable expression
+  if (!tokens.some((t) => t.type === 'NUMBER')) {
+    return null;
+  }
+
+  const sanitized = sanitizeExpressionForEvaluate(cleaned);
+  if (!sanitized || !evaluateExpression(sanitized).ok) {
+    return null;
+  }
+
+  return sanitized;
 }
 
 /**
